@@ -27,9 +27,23 @@ let panY = 0;
 const MIN_ZOOM = 0.01;
 const MAX_ZOOM = 5.0;
 let isDragging = false;
+let hasDragged = false;
 let lastMouseX = 0;
 let lastMouseY = 0;
+let isSpacePressed = false;
+let isGestureActive = false;
+let gestureStartZoom = 1.0;
+let gestureStartPanX = 0;
+let gestureStartPanY = 0;
+let touchStartDist = null;
+let touchStartZoom = 1.0;
+let touchStartCenter = null;
+let touchStartPanX = 0;
+let touchStartPanY = 0;
 let selectMode = false;
+let isBoxSelecting = false;
+let selectionBoxStart = null;
+let selectionBoxCurrent = null;
 let selectionDragStart = null;
 let selectionDragCurrent = null;
 let selectedTiles = new Set();
@@ -66,6 +80,9 @@ function init() {
     // Setup event listeners
     setupEventListeners();
 
+    // Setup top tab navigation
+    setupTabs();
+
     // Draw initial board, centered in the viewport
     centerBoardHandler();
     
@@ -94,20 +111,24 @@ function resizeCanvas() {
 
 function setupEventListeners() {
     // Settings panel controls
-    document.getElementById('close-settings').addEventListener('click', () => {
-        document.getElementById('control-panel').classList.add('hidden');
-        document.querySelector('.main-content').classList.add('controls-hidden');
-        document.getElementById('open-settings').style.display = 'block';
-        // The panel width animates over 0.3s; re-measure once it settles.
-        setTimeout(() => { resizeCanvas(); drawBoard(); }, 320);
-    });
+    const togglePanel = () => {
+        const panel = document.getElementById('control-panel');
+        const main = document.querySelector('.main-content');
+        if (panel.classList.contains('hidden')) {
+            panel.classList.remove('hidden');
+            main.classList.remove('controls-hidden');
+        } else {
+            panel.classList.add('hidden');
+            main.classList.add('controls-hidden');
+        }
+        setTimeout(() => { resizeCanvas(); drawBoard(); }, 260);
+    };
 
-    document.getElementById('open-settings').addEventListener('click', () => {
-        document.getElementById('control-panel').classList.remove('hidden');
-        document.querySelector('.main-content').classList.remove('controls-hidden');
-        document.getElementById('open-settings').style.display = 'none';
-        setTimeout(() => { resizeCanvas(); drawBoard(); }, 320);
-    });
+    const closeBtn = document.getElementById('close-settings');
+    if (closeBtn) closeBtn.addEventListener('click', togglePanel);
+
+    const openBtn = document.getElementById('open-settings');
+    if (openBtn) openBtn.addEventListener('click', togglePanel);
 
     // Keep the canvas viewport in sync with the window size.
     window.addEventListener('resize', () => {
@@ -147,10 +168,38 @@ function setupEventListeners() {
     // Tile controls
     document.getElementById('toggle-add-mode').addEventListener('click', toggleAddMode);
     document.getElementById('toggle-delete-mode').addEventListener('click', toggleDeleteMode);
+
+    // Concrete checkbox: lock color to dark gray while checked
+    document.getElementById('tile-concrete').addEventListener('change', (e) => {
+        syncConcreteColor(e.target.checked);
+    });
     
-    // Keyboard controls for Ctrl key and shortcuts
+    // Keyboard controls for Ctrl key, Spacebar pan, and shortcuts
     document.addEventListener('keydown', (e) => {
-        if (e.ctrlKey) {
+        // Spacebar hold for Inkscape/Figma canvas pan
+        if (e.code === 'Space' && !['INPUT', 'TEXTAREA'].includes(e.target.tagName)) {
+            if (!isSpacePressed) {
+                isSpacePressed = true;
+                if (!isDragging) {
+                    canvas.style.cursor = 'grab';
+                }
+            }
+            e.preventDefault();
+            return;
+        }
+
+        const typingInField = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA';
+
+        // Delete or Backspace key deletes selected tiles
+        if (!typingInField && (e.key === 'Delete' || e.key === 'Backspace')) {
+            if (selectedTiles.size > 0) {
+                e.preventDefault();
+                deleteSelectedTiles();
+                return;
+            }
+        }
+
+        if (e.ctrlKey || e.metaKey) {
             isCtrlPressed = true;
             
             // Ctrl+A to toggle add mode
@@ -158,10 +207,19 @@ function setupEventListeners() {
                 e.preventDefault();
                 toggleAddMode();
             }
-            // Ctrl+D to toggle delete mode
+            // Ctrl+D: delete selected tiles if any are selected, else toggle delete mode
             if (e.key === 'd' || e.key === 'D') {
                 e.preventDefault();
-                toggleDeleteMode();
+                if (selectedTiles.size > 0) {
+                    deleteSelectedTiles();
+                } else {
+                    toggleDeleteMode();
+                }
+            }
+            // Ctrl+F: fill selected cells (including empty ones) with the current tile
+            if (e.key === 'f' || e.key === 'F') {
+                e.preventDefault();
+                fillSelectedCells();
             }
             // Ctrl+Z for undo
             if (e.key === 'z' || e.key === 'Z') {
@@ -169,8 +227,6 @@ function setupEventListeners() {
                 undoAction();
             }
             // Ctrl+C / Ctrl+V to copy and paste the selection
-            // (ignored while typing in a text field so normal copy/paste still works)
-            const typingInField = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA';
             if ((e.key === 'c' || e.key === 'C') && !typingInField) {
                 e.preventDefault();
                 copySelectionHandler();
@@ -183,6 +239,12 @@ function setupEventListeners() {
     });
     
     document.addEventListener('keyup', (e) => {
+        if (e.code === 'Space') {
+            isSpacePressed = false;
+            if (!isDragging) {
+                updateModeButtons();
+            }
+        }
         if (!e.ctrlKey) {
             isCtrlPressed = false;
         }
@@ -199,12 +261,12 @@ function setupEventListeners() {
     // Movement buttons
     document.querySelectorAll('.dir-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
-            const direction = e.target.dataset.dir;
-            tumbleDirection(direction);
+            const direction = e.currentTarget.dataset.dir;
+            if (direction) tumbleDirection(direction);
         });
     });
     
-    // Keyboard controls (WASD)
+    // Keyboard controls (arrow keys only — WASD removed to avoid conflicts with Ctrl shortcuts)
     document.addEventListener('keydown', handleKeyPress);
     
     // Undo button
@@ -303,7 +365,10 @@ function setupEventListeners() {
     });
     
     document.getElementById('center-board').addEventListener('click', centerBoardHandler);
-    document.getElementById('toggle-select-mode').addEventListener('click', toggleSelectMode);
+    const selectToggle = document.getElementById('toggle-select-mode');
+    if (selectToggle) selectToggle.addEventListener('click', toggleSelectMode);
+    const deleteSelBtn = document.getElementById('delete-selection');
+    if (deleteSelBtn) deleteSelBtn.addEventListener('click', deleteSelectedTiles);
     document.getElementById('copy-selection').addEventListener('click', copySelectionHandler);
     document.getElementById('paste-selection').addEventListener('click', pasteSelectionHandler);
     document.getElementById('clear-selection').addEventListener('click', clearSelectionHandler);
@@ -318,15 +383,60 @@ function setupEventListeners() {
     });
     document.getElementById('palette-input').addEventListener('change', loadPalette);
     
-    // Canvas mouse events for panning
+    // Canvas mouse events for panning and tile actions
     canvas.addEventListener('mousedown', canvasMouseDown);
     canvas.addEventListener('mousemove', canvasMouseMove);
     canvas.addEventListener('mouseup', canvasMouseUp);
     canvas.addEventListener('mouseleave', canvasMouseUp);
-    canvas.addEventListener('wheel', canvasWheel);
+    canvas.addEventListener('wheel', canvasWheel, { passive: false });
+    canvas.addEventListener('contextmenu', canvasContextMenu);
+    canvas.addEventListener('auxclick', (e) => {
+        if (e.button === 1 || e.button === 2) e.preventDefault();
+    });
+
+    // Safari gesture events for pinch/expand on trackpad
+    canvas.addEventListener('gesturestart', canvasGestureStart, { passive: false });
+    canvas.addEventListener('gesturechange', canvasGestureChange, { passive: false });
+    canvas.addEventListener('gestureend', canvasGestureEnd, { passive: false });
+
+    // Touch events for touchscreen / touch trackpad
+    canvas.addEventListener('touchstart', canvasTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', canvasTouchMove, { passive: false });
+    canvas.addEventListener('touchend', canvasTouchEnd, { passive: false });
     
     // Canvas click
     canvas.addEventListener('click', canvasClickHandler);
+}
+
+// ============================================
+// Top Tabs Navigation
+// ============================================
+function setupTabs() {
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    const tabPanes = document.querySelectorAll('.tab-pane');
+    const tabTitle = document.getElementById('current-tab-title');
+
+    tabBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const targetTab = btn.dataset.tab;
+            tabBtns.forEach(b => b.classList.remove('active'));
+            tabPanes.forEach(p => p.classList.remove('active'));
+
+            btn.classList.add('active');
+            const activePane = document.getElementById(targetTab);
+            if (activePane) activePane.classList.add('active');
+            if (tabTitle) tabTitle.textContent = btn.textContent;
+
+            // If sidebar is hidden, open it when a tab is clicked
+            const panel = document.getElementById('control-panel');
+            const main = document.querySelector('.main-content');
+            if (panel && panel.classList.contains('hidden')) {
+                panel.classList.remove('hidden');
+                main.classList.remove('controls-hidden');
+                setTimeout(() => { resizeCanvas(); drawBoard(); }, 260);
+            }
+        });
+    });
 }
 
 function resizeBoardHandler() {
@@ -442,54 +552,60 @@ function updateModeButtons() {
     const deleteBtn = document.getElementById('toggle-delete-mode');
     const selectBtn = document.getElementById('toggle-select-mode');
     
-    if (quickAddMode) {
-        addBtn.classList.add('active');
-        canvas.style.cursor = 'crosshair';
-    } else {
-        addBtn.classList.remove('active');
+    if (addBtn) {
+        if (quickAddMode) addBtn.classList.add('active');
+        else addBtn.classList.remove('active');
     }
     
-    if (quickDeleteMode) {
-        deleteBtn.classList.add('active');
-        canvas.style.cursor = 'not-allowed';
-    } else {
-        deleteBtn.classList.remove('active');
+    if (deleteBtn) {
+        if (quickDeleteMode) deleteBtn.classList.add('active');
+        else deleteBtn.classList.remove('active');
     }
 
-    if (selectMode) {
-        selectBtn.classList.add('active');
-        selectBtn.textContent = 'Disable Select Mode';
-        canvas.style.cursor = selectionMoveStart ? 'grabbing' : 'crosshair';
-    } else {
-        selectBtn.classList.remove('active');
-        selectBtn.textContent = 'Enable Select Mode';
+    if (selectBtn) {
+        if (selectMode) {
+            selectBtn.classList.add('active');
+            selectBtn.textContent = 'Disable Select Mode';
+        } else {
+            selectBtn.classList.remove('active');
+            selectBtn.textContent = 'Enable Select Mode';
+        }
     }
-    
-    if (!quickAddMode && !quickDeleteMode && !selectMode) {
-        canvas.style.cursor = 'default';
+
+    if (canvas) {
+        if (quickAddMode) {
+            canvas.style.cursor = 'crosshair';
+        } else if (quickDeleteMode) {
+            canvas.style.cursor = 'not-allowed';
+        } else if (selectMode) {
+            canvas.style.cursor = selectionMoveStart ? 'grabbing' : 'crosshair';
+        } else {
+            canvas.style.cursor = isSpacePressed ? 'grab' : 'default';
+        }
     }
 }
 
 function canvasMouseDown(e) {
-    if (selectMode) {
-        const start = getGridCoordinatesFromEvent(e, true);
-        if (!start) return;
-        isDragging = false;
-        if (selectedTiles.size > 0 && selectedTiles.has(tileKey(start.x, start.y))) {
-            selectionMoveStart = start;
-            selectionMoveOffset = { x: 0, y: 0 };
-            updateModeButtons();
-            setSelectionStatus('Dragging selection...');
-            drawBoard();
-            return;
-        }
-        selectionDragStart = start;
-        selectionDragCurrent = start;
-        drawBoard();
+    hasDragged = false;
+
+    // Right click (or two-finger click on trackpad): delete tile under cursor even in Add mode
+    if (e.button === 2) {
+        e.preventDefault();
+        deleteTileAtMouse(e);
         return;
     }
 
-    // Don't pan in quick add/delete modes
+    // Spacebar held down or Middle-click (Inkscape style): pan canvas regardless of mode
+    if (isSpacePressed || e.button === 1) {
+        e.preventDefault();
+        isDragging = true;
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+        canvas.style.cursor = 'grabbing';
+        return;
+    }
+
+    // Quick add / delete modes
     if (quickAddMode || quickDeleteMode) {
         if (quickAddMode) {
             addTileAtMouse(e);
@@ -498,36 +614,42 @@ function canvasMouseDown(e) {
         }
         return;
     }
-    
-    isDragging = true;
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
-    canvas.style.cursor = 'grabbing';
+
+    // Default mode: Selection & Moving (Desktop marquee box selection)
+    const start = getGridCoordinatesFromEvent(e, true);
+    const boardPos = getBoardCoordinatesFromEvent(e);
+
+    // If clicking on any already-selected cell (tile or empty), initiate dragging/moving the selection
+    if (start && selectedTiles.size > 0 && selectedTiles.has(tileKey(start.x, start.y))) {
+        selectionMoveStart = start;
+        selectionMoveOffset = { x: 0, y: 0 };
+        canvas.style.cursor = 'grabbing';
+        setSelectionStatus('Dragging selection...');
+        drawBoard();
+        return;
+    }
+
+    // Otherwise, initiate desktop-style marquee box selection
+    isBoxSelecting = true;
+    selectionBoxStart = boardPos;
+    selectionBoxCurrent = boardPos;
+    selectionDragStart = start;
+    selectionDragCurrent = start;
+    canvas.style.cursor = 'crosshair';
 }
 
 function canvasMouseMove(e) {
     // Track the last hovered grid cell so paste can place tiles under the cursor
     lastHoverGrid = getGridCoordinatesFromEvent(e, true);
 
-    if (selectMode && selectionMoveStart && (e.buttons & 1) === 1) {
-        const current = getGridCoordinatesFromEvent(e, true);
-        if (!current) return;
-        selectionMoveOffset = {
-            x: current.x - selectionMoveStart.x,
-            y: current.y - selectionMoveStart.y
-        };
-        drawBoard();
+    // Right-button drag to delete tiles (even in Add mode)
+    if ((e.buttons & 2) === 2) {
+        deleteTileAtMouse(e);
         return;
     }
 
-    if (selectMode && selectionDragStart && (e.buttons & 1) === 1) {
-        selectionDragCurrent = getGridCoordinatesFromEvent(e, true);
-        drawBoard();
-        return;
-    }
-
-    // Handle drag-to-add/delete in quick modes (no isDragging check needed)
-    if (e.buttons === 1 && (quickAddMode || quickDeleteMode)) {
+    // Handle drag-to-add/delete in quick modes
+    if (e.buttons === 1 && (quickAddMode || quickDeleteMode) && !isSpacePressed) {
         if (quickAddMode) {
             addTileAtMouse(e);
         } else if (quickDeleteMode) {
@@ -535,80 +657,271 @@ function canvasMouseMove(e) {
         }
         return;
     }
-    
-    if (!isDragging) return;
-    
-    const deltaX = e.clientX - lastMouseX;
-    const deltaY = e.clientY - lastMouseY;
-    
-    panX += deltaX;
-    panY += deltaY;
-    
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
-    
-    // Throttle redraw during pan for better performance
-    if (mouseMoveTimeout) {
-        return; // Skip this redraw
-    }
-    
-    mouseMoveTimeout = setTimeout(() => {
-        mouseMoveTimeout = null;
-    }, 16); // Throttle to ~60fps
-    
-    drawBoard();
-}
 
-function canvasMouseUp(e) {
-    if (selectMode && selectionMoveStart) {
-        const offset = selectionMoveOffset || { x: 0, y: 0 };
-        selectionMoveStart = null;
-        selectionMoveOffset = null;
-        updateModeButtons();
-        if (offset.x !== 0 || offset.y !== 0) {
-            moveSelectionByOffset(offset.x, offset.y);
-        } else {
-            setSelectionStatus(`Selected ${selectedTiles.size} tile(s).`);
-            drawBoard();
-        }
+    // Dragging selected tiles
+    if (selectionMoveStart && (e.buttons & 1) === 1 && !isSpacePressed) {
+        const current = getGridCoordinatesFromEvent(e, true);
+        if (!current) return;
+        const dx = current.x - selectionMoveStart.x;
+        const dy = current.y - selectionMoveStart.y;
+        if (dx !== 0 || dy !== 0) hasDragged = true;
+        selectionMoveOffset = { x: dx, y: dy };
+        drawBoard();
         return;
     }
 
-    if (selectMode && selectionDragStart) {
-        const end = selectionDragCurrent || getGridCoordinatesFromEvent(e, true);
-        if (end) {
-            captureSelectionRectangle(selectionDragStart, end);
+    // Dragging desktop marquee box selection
+    if (isBoxSelecting && (e.buttons & 1) === 1 && !isSpacePressed) {
+        const curPos = getBoardCoordinatesFromEvent(e);
+        if (Math.hypot(curPos.x - selectionBoxStart.x, curPos.y - selectionBoxStart.y) > 3) {
+            hasDragged = true;
         }
+        selectionBoxCurrent = curPos;
+
+        const boxMinX = Math.min(selectionBoxStart.x, selectionBoxCurrent.x);
+        const boxMaxX = Math.max(selectionBoxStart.x, selectionBoxCurrent.x);
+        const boxMinY = Math.min(selectionBoxStart.y, selectionBoxCurrent.y);
+        const boxMaxY = Math.max(selectionBoxStart.y, selectionBoxCurrent.y);
+
+        selectedTiles = getCellsEnclosedInBox(boxMinX, boxMaxX, boxMinY, boxMaxY);
+        if (selectedTiles.size > 0) {
+            const tileCount = countSelectedTiles();
+            const emptyCount = selectedTiles.size - tileCount;
+            setSelectionStatus(`Selecting ${tileCount} tile(s), ${emptyCount} empty cell(s)...`);
+        }
+        drawBoard();
+        return;
+    }
+
+    // Panning canvas (Spacebar or middle click)
+    if (isDragging) {
+        const deltaX = e.clientX - lastMouseX;
+        const deltaY = e.clientY - lastMouseY;
+        if (Math.hypot(deltaX, deltaY) > 2) {
+            hasDragged = true;
+        }
+        panX += deltaX;
+        panY += deltaY;
+        lastMouseX = e.clientX;
+        lastMouseY = e.clientY;
+        drawBoard();
+        return;
+    }
+
+    // Hover cursor updates when no buttons are pressed
+    if (e.buttons === 0 && !isSpacePressed && !quickAddMode && !quickDeleteMode) {
+        const hoverGrid = getGridCoordinatesFromEvent(e);
+        if (hoverGrid && selectedTiles.size > 0 && selectedTiles.has(tileKey(hoverGrid.x, hoverGrid.y))) {
+            canvas.style.cursor = 'grab';
+        } else {
+            canvas.style.cursor = 'default';
+        }
+    }
+}
+
+function canvasMouseUp(e) {
+    if (selectionMoveStart) {
+        const offset = selectionMoveOffset || { x: 0, y: 0 };
+        selectionMoveStart = null;
+        selectionMoveOffset = null;
+        if (offset.x !== 0 || offset.y !== 0) {
+            moveSelectionByOffset(offset.x, offset.y);
+        } else {
+            setSelectionStatus(`Selected ${selectedTiles.size} tile(s). Press Ctrl+D to delete.`);
+            drawBoard();
+        }
+        canvas.style.cursor = 'default';
+        return;
+    }
+
+    if (isBoxSelecting) {
+        isBoxSelecting = false;
+        const boxStart = selectionBoxStart;
+        const boxCur = selectionBoxCurrent;
+        selectionBoxStart = null;
+        selectionBoxCurrent = null;
         selectionDragStart = null;
         selectionDragCurrent = null;
+
+        if (!hasDragged) {
+            // Click without drag: click on a tile selects it; click on empty space deselects
+            const clickedGrid = getGridCoordinatesFromEvent(e);
+            if (clickedGrid && board.coordToTile[clickedGrid.x] && board.coordToTile[clickedGrid.x][clickedGrid.y]) {
+                selectedTiles = new Set([tileKey(clickedGrid.x, clickedGrid.y)]);
+                setSelectionStatus('Selected 1 tile. Press Ctrl+D to delete.');
+            } else {
+                clearSelection(false);
+                setSelectionStatus('Selection cleared.');
+            }
+        } else {
+            if (boxStart && boxCur) {
+                const boxMinX = Math.min(boxStart.x, boxCur.x);
+                const boxMaxX = Math.max(boxStart.x, boxCur.x);
+                const boxMinY = Math.min(boxStart.y, boxCur.y);
+                const boxMaxY = Math.max(boxStart.y, boxCur.y);
+                selectedTiles = getCellsEnclosedInBox(boxMinX, boxMaxX, boxMinY, boxMaxY);
+            }
+            if (selectedTiles.size > 0) {
+                const tileCount = countSelectedTiles();
+                const emptyCount = selectedTiles.size - tileCount;
+                // Compute and store origin as top-left of the bounding box
+                const coords = Array.from(selectedTiles).map(parseTileKey);
+                selectionOrigin = {
+                    x: Math.min(...coords.map(c => c.x)),
+                    y: Math.min(...coords.map(c => c.y))
+                };
+                setSelectionStatus(`Selected ${tileCount} tile(s) + ${emptyCount} empty cell(s). Ctrl+D delete | Ctrl+F fill.`);
+            } else {
+                setSelectionStatus('No cells in selected area.');
+            }
+        }
+        canvas.style.cursor = 'default';
         drawBoard();
         return;
     }
 
     isDragging = false;
-    canvas.style.cursor = 'grab';
+    canvas.style.cursor = isSpacePressed ? 'grab' : (quickAddMode || quickDeleteMode ? canvas.style.cursor : 'default');
 }
 
 function canvasWheel(e) {
     e.preventDefault();
-    
-    const delta = e.deltaY > 0 ? 0.9 : 1.1;
-    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * delta));
-    
-    // Zoom towards mouse position
+
+    if (isGestureActive) {
+        return;
+    }
+
+    // Determine if this is a zoom gesture:
+    // On Mac trackpads, pinch and expand gestures fire wheel events with e.ctrlKey === true.
+    // Also, Ctrl+wheel or Meta+wheel (Cmd+wheel on Mac) triggers zoom.
+    const isZoom = e.ctrlKey || e.metaKey;
+
+    if (isZoom) {
+        const rect = canvas.getBoundingClientRect();
+        const mouseX = e.clientX - rect.left;
+        const mouseY = e.clientY - rect.top;
+
+        // Calculate smooth zoom factor
+        let zoomFactor;
+        if (Math.abs(e.deltaY) >= 50 && Number.isInteger(e.deltaY)) {
+            zoomFactor = e.deltaY > 0 ? 0.88 : 1.14;
+        } else {
+            zoomFactor = Math.exp(-e.deltaY * 0.01);
+        }
+
+        const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * zoomFactor));
+        if (newZoom !== zoom) {
+            panX = mouseX - (mouseX - panX) * (newZoom / zoom);
+            panY = mouseY - (mouseY - panY) * (newZoom / zoom);
+            zoom = newZoom;
+            drawBoard();
+        }
+    } else {
+        // Two-finger glide across trackpad for moving across the canvas (or standard mouse wheel pan)
+        let unit = 1;
+        if (e.deltaMode === 1) { // DOM_DELTA_LINE
+            unit = 20;
+        } else if (e.deltaMode === 2) { // DOM_DELTA_PAGE
+            unit = window.innerHeight || 400;
+        }
+
+        panX -= e.deltaX * unit;
+        panY -= e.deltaY * unit;
+
+        drawBoard();
+    }
+}
+
+// ============================================
+// Trackpad Gesture Events (Safari / WebKit)
+// ============================================
+function canvasGestureStart(e) {
+    e.preventDefault();
+    isGestureActive = true;
+    gestureStartZoom = zoom;
+    gestureStartPanX = panX;
+    gestureStartPanY = panY;
+}
+
+function canvasGestureChange(e) {
+    e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const mouseX = e.clientX - rect.left;
     const mouseY = e.clientY - rect.top;
-    
-    // Adjust pan to zoom towards cursor
-    panX = mouseX - (mouseX - panX) * (newZoom / zoom);
-    panY = mouseY - (mouseY - panY) * (newZoom / zoom);
-    
-    zoom = newZoom;
-    drawBoard();
+
+    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, gestureStartZoom * e.scale));
+    if (newZoom !== zoom) {
+        panX = mouseX - (mouseX - gestureStartPanX) * (newZoom / gestureStartZoom);
+        panY = mouseY - (mouseY - gestureStartPanY) * (newZoom / gestureStartZoom);
+        zoom = newZoom;
+        drawBoard();
+    }
+}
+
+function canvasGestureEnd(e) {
+    e.preventDefault();
+    setTimeout(() => {
+        isGestureActive = false;
+    }, 60);
+}
+
+// ============================================
+// Touch Events (Touchscreen & Stylus Support)
+// ============================================
+function canvasTouchStart(e) {
+    if (e.touches.length === 2) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        touchStartDist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+        touchStartZoom = zoom;
+        touchStartPanX = panX;
+        touchStartPanY = panY;
+        const rect = canvas.getBoundingClientRect();
+        touchStartCenter = {
+            x: (t1.clientX + t2.clientX) / 2 - rect.left,
+            y: (t1.clientY + t2.clientY) / 2 - rect.top
+        };
+    }
+}
+
+function canvasTouchMove(e) {
+    if (e.touches.length === 2 && touchStartDist && touchStartCenter) {
+        e.preventDefault();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+        const rect = canvas.getBoundingClientRect();
+        const curCenter = {
+            x: (t1.clientX + t2.clientX) / 2 - rect.left,
+            y: (t1.clientY + t2.clientY) / 2 - rect.top
+        };
+
+        const scale = dist / touchStartDist;
+        const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, touchStartZoom * scale));
+
+        panX = curCenter.x - (touchStartCenter.x - touchStartPanX) * (newZoom / touchStartZoom);
+        panY = curCenter.y - (touchStartCenter.y - touchStartPanY) * (newZoom / touchStartZoom);
+        zoom = newZoom;
+        drawBoard();
+    }
+}
+
+function canvasTouchEnd(e) {
+    if (e.touches.length < 2) {
+        touchStartDist = null;
+        touchStartCenter = null;
+    }
+}
+
+function canvasContextMenu(e) {
+    e.preventDefault();
+    deleteTileAtMouse(e);
 }
 
 function canvasClickHandler(e) {
+    if (e.button === 2) return;
+    if (hasDragged || isSpacePressed) return;
     if (selectMode) return;
 
     // Handle quick add mode
@@ -663,13 +976,18 @@ function deleteTileAtMouse(e) {
     
     const tile = board.coordToTile[gridX][gridY];
     if (!tile) return;
+    saveStateToHistory();
     removeTileAtCoord(gridX, gridY);
+    if (selectedTiles.has(tileKey(gridX, gridY))) {
+        selectedTiles.delete(tileKey(gridX, gridY));
+    }
     
     drawBoard();
     updateInfo();
 }
 
 function getGridCoordinatesFromEvent(e, clampToBoard = false) {
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const mouseX = e.clientX - rect.left;
     const mouseY = e.clientY - rect.top;
@@ -752,7 +1070,7 @@ function captureSelectionRectangle(start, end) {
     selectedTiles.clear();
     for (let x = minX; x <= maxX; x++) {
         for (let y = minY; y <= maxY; y++) {
-            if (board.coordToTile[x][y]) {
+            if (board.coordToTile[x] && board.coordToTile[x][y]) {
                 selectedTiles.add(tileKey(x, y));
             }
         }
@@ -765,12 +1083,135 @@ function captureSelectionRectangle(start, end) {
     }
     
     selectionOrigin = { x: minX, y: minY };
-    setSelectionStatus(`Selected ${selectedTiles.size} tile(s).`);
+    setSelectionStatus(`Selected ${selectedTiles.size} tile(s). Press Ctrl+D to delete.`);
+}
+
+function getBoardCoordinatesFromEvent(e) {
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    return {
+        x: (mouseX - panX) / zoom,
+        y: (mouseY - panY) / zoom
+    };
+}
+
+// Legacy: only tiles (used internally where needed)
+function getTilesEnclosedInBox(boxMinX, boxMaxX, boxMinY, boxMaxY) {
+    const enclosed = new Set();
+    const minCol = Math.max(0, Math.floor(boxMinX / cellSize));
+    const maxCol = Math.min(board.Cols - 1, Math.floor(boxMaxX / cellSize));
+    const minRow = Math.max(0, Math.floor(boxMinY / cellSize));
+    const maxRow = Math.min(board.Rows - 1, Math.floor(boxMaxY / cellSize));
+
+    for (let x = minCol; x <= maxCol; x++) {
+        for (let y = minRow; y <= maxRow; y++) {
+            if (board.coordToTile[x] && board.coordToTile[x][y]) {
+                const tileLeft = x * cellSize;
+                const tileRight = (x + 1) * cellSize;
+                const tileTop = y * cellSize;
+                const tileBottom = (y + 1) * cellSize;
+                if (tileRight > boxMinX && tileLeft < boxMaxX &&
+                    tileBottom > boxMinY && tileTop < boxMaxY) {
+                    enclosed.add(tileKey(x, y));
+                }
+            }
+        }
+    }
+    return enclosed;
+}
+
+// Extended: selects ALL grid cells (tiles + empty) within the box
+function getCellsEnclosedInBox(boxMinX, boxMaxX, boxMinY, boxMaxY) {
+    const enclosed = new Set();
+    const minCol = Math.max(0, Math.floor(boxMinX / cellSize));
+    const maxCol = Math.min(board.Cols - 1, Math.floor(boxMaxX / cellSize));
+    const minRow = Math.max(0, Math.floor(boxMinY / cellSize));
+    const maxRow = Math.min(board.Rows - 1, Math.floor(boxMaxY / cellSize));
+
+    for (let x = minCol; x <= maxCol; x++) {
+        for (let y = minRow; y <= maxRow; y++) {
+            const tileLeft = x * cellSize;
+            const tileRight = (x + 1) * cellSize;
+            const tileTop = y * cellSize;
+            const tileBottom = (y + 1) * cellSize;
+            if (tileRight > boxMinX && tileLeft < boxMaxX &&
+                tileBottom > boxMinY && tileTop < boxMaxY) {
+                enclosed.add(tileKey(x, y));
+            }
+        }
+    }
+    return enclosed;
+}
+
+// Count how many selected cells actually contain tiles
+function countSelectedTiles() {
+    let count = 0;
+    for (const key of selectedTiles) {
+        const { x, y } = parseTileKey(key);
+        if (board.coordToTile[x] && board.coordToTile[x][y]) count++;
+    }
+    return count;
+}
+
+function deleteSelectedTiles() {
+    if (selectedTiles.size === 0) return false;
+    saveStateToHistory();
+    let count = 0;
+    for (const key of selectedTiles) {
+        const { x, y } = parseTileKey(key);
+        if (board.coordToTile[x] && board.coordToTile[x][y]) {
+            removeTileAtCoord(x, y);
+            count++;
+        }
+    }
+    clearSelection(false);
+    drawBoard();
+    updateInfo();
+    setSelectionStatus(`Deleted ${count} tile(s).`);
+    return true;
+}
+
+// Ctrl+F: fill all selected cells (empty ones) with the current tile settings from the editor
+function fillSelectedCells() {
+    if (selectedTiles.size === 0) {
+        setSelectionStatus('Nothing selected. Drag a box over cells first, then press Ctrl+F.');
+        return;
+    }
+
+    const name = document.getElementById('tile-name')?.value || '';
+    const color = document.getElementById('tile-color')?.value || '#4a9eff';
+    const isConcrete = document.getElementById('tile-concrete')?.checked || false;
+    const glues = [
+        document.getElementById('glue-n')?.value || ' ',
+        document.getElementById('glue-e')?.value || ' ',
+        document.getElementById('glue-s')?.value || ' ',
+        document.getElementById('glue-w')?.value || ' '
+    ];
+
+    const tileData = { name, color, isConcrete, glues };
+
+    saveStateToHistory();
+    let filled = 0;
+    for (const key of selectedTiles) {
+        const { x, y } = parseTileKey(key);
+        if (x < 0 || x >= board.Cols || y < 0 || y >= board.Rows) continue;
+        if (board.coordToTile[x] && board.coordToTile[x][y]) continue; // skip occupied cells
+        placeTileAt(tileData, x, y);
+        filled++;
+    }
+    if (filled > 0 && !isConcrete) {
+        board.ActivateGlues();
+    }
+    drawBoard();
+    updateInfo();
+    setSelectionStatus(`Filled ${filled} empty cell(s).`);
 }
 
 function copySelectionHandler() {
     if (selectedTiles.size === 0) {
-        alert('No tiles selected. Enable select mode and drag over tiles first.');
+        alert('No tiles selected. Click & drag a box over tiles first.');
         return;
     }
     
@@ -886,67 +1327,89 @@ function removeTileAtCoord(x, y) {
 }
 
 function moveSelectionByOffset(offsetX, offsetY) {
-    if (offsetX === 0 && offsetY === 0) {
-        alert('Move offset cannot be (0, 0).');
-        return;
-    }
-    
-    const sourceCoords = Array.from(selectedTiles).map(parseTileKey);
+    if (offsetX === 0 && offsetY === 0) return;
+
+    // Collect only the tiles that actually exist in the selection
     const movingTiles = [];
-    for (const { x, y } of sourceCoords) {
-        const tile = board.coordToTile[x][y];
+    for (const key of selectedTiles) {
+        const { x, y } = parseTileKey(key);
+        const tile = board.coordToTile[x] && board.coordToTile[x][y];
         if (!tile) continue;
         movingTiles.push({
             sourceX: x,
             sourceY: y,
-            dx: x - (selectionOrigin ? selectionOrigin.x : 0),
-            dy: y - (selectionOrigin ? selectionOrigin.y : 0),
+            targetX: x + offsetX,
+            targetY: y + offsetY,
             color: tile.color,
             glues: [...tile.glues],
             name: tile.name || '',
             isConcrete: tile.isConcrete === true
         });
     }
-    
+
     if (movingTiles.length === 0) {
-        alert('Selected tiles are no longer available.');
-        clearSelection();
+        // Selection has only empty cells — just shift the selection set
+        const newSelection = new Set();
+        for (const key of selectedTiles) {
+            const { x, y } = parseTileKey(key);
+            const nx = x + offsetX;
+            const ny = y + offsetY;
+            if (nx >= 0 && nx < board.Cols && ny >= 0 && ny < board.Rows) {
+                newSelection.add(tileKey(nx, ny));
+            }
+        }
+        selectedTiles = newSelection;
+        if (selectionOrigin) {
+            selectionOrigin = { x: selectionOrigin.x + offsetX, y: selectionOrigin.y + offsetY };
+        }
+        setSelectionStatus(`Moved selection.`);
+        drawBoard();
         return;
     }
-    
-    const sourceSet = new Set(sourceCoords.map(c => tileKey(c.x, c.y)));
-    const base = selectionOrigin || {
-        x: Math.min(...sourceCoords.map(c => c.x)),
-        y: Math.min(...sourceCoords.map(c => c.y))
-    };
-    
-    const movedTemplate = movingTiles.map(tile => ({
-        ...tile,
-        dx: tile.dx + offsetX,
-        dy: tile.dy + offsetY
-    }));
-    
-    const placementError = validatePlacement(base.x, base.y, movedTemplate, sourceSet);
-    if (placementError) {
-        alert(`Cannot move selection: ${placementError}`);
-        return;
+
+    // Validate: all target positions must be in bounds and unoccupied (unless also being vacated)
+    const sourceSet = new Set(movingTiles.map(t => tileKey(t.sourceX, t.sourceY)));
+    for (const t of movingTiles) {
+        if (t.targetX < 0 || t.targetX >= board.Cols || t.targetY < 0 || t.targetY >= board.Rows) {
+            alert(`Cannot move: tile would land outside board bounds.`);
+            return;
+        }
+        const occupied = board.coordToTile[t.targetX] && board.coordToTile[t.targetX][t.targetY];
+        if (occupied && !sourceSet.has(tileKey(t.targetX, t.targetY))) {
+            alert(`Cannot move: a tile is already at (${t.targetX}, ${t.targetY}).`);
+            return;
+        }
     }
-    
+
     saveStateToHistory();
-    for (const tileData of movingTiles) {
-        removeTileAtCoord(tileData.sourceX, tileData.sourceY);
+
+    // Remove from source positions
+    for (const t of movingTiles) {
+        removeTileAtCoord(t.sourceX, t.sourceY);
     }
-    
+
+    // Place at target positions and build new selection
     const newSelection = new Set();
-    for (const tileData of movedTemplate) {
-        const x = base.x + tileData.dx;
-        const y = base.y + tileData.dy;
-        placeTileAt(tileData, x, y);
-        newSelection.add(tileKey(x, y));
+    for (const t of movingTiles) {
+        placeTileAt(t, t.targetX, t.targetY);
+        newSelection.add(tileKey(t.targetX, t.targetY));
     }
-    
+
+    // Also shift any empty-cell entries in the selection
+    for (const key of selectedTiles) {
+        if (newSelection.has(key)) continue;
+        const { x, y } = parseTileKey(key);
+        const nx = x + offsetX;
+        const ny = y + offsetY;
+        if (nx >= 0 && nx < board.Cols && ny >= 0 && ny < board.Rows) {
+            newSelection.add(tileKey(nx, ny));
+        }
+    }
+
     selectedTiles = newSelection;
-    selectionOrigin = { x: base.x + offsetX, y: base.y + offsetY };
+    if (selectionOrigin) {
+        selectionOrigin = { x: selectionOrigin.x + offsetX, y: selectionOrigin.y + offsetY };
+    }
     setSelectionStatus(`Moved ${movingTiles.length} tile(s).`);
     drawBoard();
     updateInfo();
@@ -957,31 +1420,30 @@ function handleKeyPress(e) {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
         return;
     }
+    // Ignore if a Ctrl/Meta modifier is held (those shortcuts are handled above)
+    if (e.ctrlKey || e.metaKey) return;
     
     const key = e.key.toLowerCase();
     let direction = null;
     
+    // Arrow keys only — WASD removed to avoid conflicts with Ctrl+A/D shortcuts
     switch(key) {
-        case 'w':
         case 'arrowup':
             direction = 'N';
             break;
-        case 'a':
         case 'arrowleft':
             direction = 'W';
             break;
-        case 's':
         case 'arrowdown':
             direction = 'S';
             break;
-        case 'd':
         case 'arrowright':
             direction = 'E';
             break;
     }
     
     if (direction) {
-        e.preventDefault(); // Prevent scrolling with WASD and arrow keys
+        e.preventDefault(); // Prevent scrolling with arrow keys
         tumbleDirection(direction);
     }
 }
@@ -1148,6 +1610,7 @@ function drawBoard() {
 }
 
 function drawBoardImmediate() {
+    if (!ctx || !canvas) return;
     const startTime = performance.now();
     
     // Save context state
@@ -1271,34 +1734,61 @@ function drawBoardImmediate() {
         for (const key of selectedTiles) {
             const { x, y } = parseTileKey(key);
             if (x < 0 || x >= board.Cols || y < 0 || y >= board.Rows) continue;
-            if (!board.coordToTile[x][y]) continue;
+            const hasTile = board.coordToTile[x] && board.coordToTile[x][y];
             let drawX = x;
             let drawY = y;
             let isInvalidPreview = false;
-            if (hasPreviewOffset) {
+            if (hasPreviewOffset && hasTile) {
                 drawX = x + selectionMoveOffset.x;
                 drawY = y + selectionMoveOffset.y;
                 if (drawX < 0 || drawX >= board.Cols || drawY < 0 || drawY >= board.Rows) {
                     isInvalidPreview = true;
                 } else {
-                    const occupied = board.coordToTile[drawX][drawY];
+                    const occupied = board.coordToTile[drawX] && board.coordToTile[drawX][drawY];
                     if (occupied && !selectedTiles.has(tileKey(drawX, drawY))) {
                         isInvalidPreview = true;
                     }
                 }
             }
             if (drawX < 0 || drawX >= board.Cols || drawY < 0 || drawY >= board.Rows) continue;
-            ctx.strokeStyle = isInvalidPreview ? '#dc2626' : '#f59e0b';
-            ctx.fillStyle = isInvalidPreview ? 'rgba(220, 38, 38, 0.25)' : 'rgba(245, 158, 11, 0.25)';
             const tileX = drawX * cellSize;
             const tileY = drawY * cellSize;
-            ctx.fillRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
-            ctx.strokeRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
+            if (hasTile) {
+                // Tile cell — amber highlight (or red if move preview is invalid)
+                ctx.strokeStyle = isInvalidPreview ? '#dc2626' : '#f59e0b';
+                ctx.fillStyle = isInvalidPreview ? 'rgba(220, 38, 38, 0.25)' : 'rgba(245, 158, 11, 0.25)';
+                ctx.fillRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
+                ctx.strokeRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
+            } else {
+                // Empty cell — dashed blue highlight to indicate it can be filled with Ctrl+F
+                ctx.strokeStyle = 'rgba(99, 179, 237, 0.85)';
+                ctx.fillStyle = 'rgba(99, 179, 237, 0.12)';
+                ctx.setLineDash([Math.max(3 / zoom, 1), Math.max(3 / zoom, 1)]);
+                ctx.fillRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
+                ctx.strokeRect(tileX + 1, tileY + 1, cellSize - 2, cellSize - 2);
+                ctx.setLineDash([]);
+            }
         }
         ctx.restore();
     }
 
-    if (selectionDragStart && selectionDragCurrent) {
+    if (isBoxSelecting && selectionBoxStart && selectionBoxCurrent) {
+        const boxMinX = Math.min(selectionBoxStart.x, selectionBoxCurrent.x);
+        const boxMaxX = Math.max(selectionBoxStart.x, selectionBoxCurrent.x);
+        const boxMinY = Math.min(selectionBoxStart.y, selectionBoxCurrent.y);
+        const boxMaxY = Math.max(selectionBoxStart.y, selectionBoxCurrent.y);
+        const rectW = boxMaxX - boxMinX;
+        const rectH = boxMaxY - boxMinY;
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(59, 130, 246, 0.15)';
+        ctx.fillRect(boxMinX, boxMinY, rectW, rectH);
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 1.5 / zoom;
+        ctx.setLineDash([6 / zoom, 4 / zoom]);
+        ctx.strokeRect(boxMinX, boxMinY, rectW, rectH);
+        ctx.restore();
+    } else if (selectionDragStart && selectionDragCurrent) {
         const minX = Math.min(selectionDragStart.x, selectionDragCurrent.x);
         const minY = Math.min(selectionDragStart.y, selectionDragCurrent.y);
         const maxX = Math.max(selectionDragStart.x, selectionDragCurrent.x);
@@ -1413,6 +1903,8 @@ function updateInfo() {
 
 function updateGlueButtonState() {
     const btn = document.getElementById('activate-glues');
+    if (!btn) return;
+    btn.style.color = '#ffffff';
     if (gluesActivated) {
         btn.style.background = 'linear-gradient(135deg, #10b981 0%, #059669 100%)';
         btn.textContent = 'Glues Active ✓';
@@ -1946,6 +2438,30 @@ async function loadExampleHandler() {
 // Tile Palette System
 // ============================================
 
+const CONCRETE_DEFAULT_COLOR = '#555555';
+
+/**
+ * Syncs the color picker state based on whether the concrete checkbox is checked.
+ * When concrete is checked: set color to dark gray and disable the picker.
+ * When unchecked: re-enable the picker.
+ */
+function syncConcreteColor(isConcrete) {
+    const colorInput = document.getElementById('tile-color');
+    if (!colorInput) return;
+    if (isConcrete) {
+        colorInput.value = CONCRETE_DEFAULT_COLOR;
+        colorInput.disabled = true;
+        colorInput.title = 'Color is fixed for concrete tiles';
+        colorInput.style.opacity = '0.45';
+        colorInput.style.cursor = 'not-allowed';
+    } else {
+        colorInput.disabled = false;
+        colorInput.title = '';
+        colorInput.style.opacity = '';
+        colorInput.style.cursor = '';
+    }
+}
+
 function saveTileType() {
     const name = document.getElementById('tile-name').value || 'Tile ' + (tilePalette.length + 1);
     const color = document.getElementById('tile-color').value;
@@ -1985,15 +2501,16 @@ function renderTilePalette() {
     const grid = document.createElement('div');
     grid.style.cssText = `
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(65px, 1fr));
-        gap: 20px 8px;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 22px 8px;
         padding: 5px;
+        width: 100%;
     `;
     
     tilePalette.forEach((tileType, index) => {
         // Create wrapper for tile + label
         const wrapper = document.createElement('div');
-        wrapper.style.cssText = 'position: relative;';
+        wrapper.style.cssText = 'position: relative; display: flex; flex-direction: column; align-items: center; padding-bottom: 18px;';
         
         const tileButton = document.createElement('div');
         tileButton.className = 'palette-tile';
@@ -2079,24 +2596,6 @@ function renderTilePalette() {
         
         tileButton.appendChild(glueOverlay);
         
-        // Add name label
-        const nameLabel = document.createElement('div');
-        nameLabel.style.cssText = `
-            position: absolute;
-            bottom: -18px;
-            left: 50%;
-            transform: translateX(-50%);
-            font-size: 10px;
-            color: #333;
-            white-space: nowrap;
-            max-width: 80px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        `;
-        nameLabel.textContent = tileType.name;
-        nameLabel.title = tileType.name;
-        tileButton.appendChild(nameLabel);
-        
         // Add concrete indicator
         if (tileType.isConcrete) {
             const concreteIndicator = document.createElement('div');
@@ -2119,7 +2618,23 @@ function renderTilePalette() {
             selectPaletteTile(index);
         };
         
+        // Add name label below the tile button (inside wrapper)
+        const nameLabel = document.createElement('div');
+        nameLabel.style.cssText = `
+            font-size: 10px;
+            color: #333;
+            white-space: nowrap;
+            max-width: 70px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            text-align: center;
+            margin-top: 3px;
+        `;
+        nameLabel.textContent = tileType.name;
+        nameLabel.title = tileType.name;
+        
         wrapper.appendChild(tileButton);
+        wrapper.appendChild(nameLabel);
         grid.appendChild(wrapper);
     });
     
@@ -2141,9 +2656,10 @@ function selectPaletteTile(index) {
 }
 
 function loadTileTypeToInputs(tileType) {
+    document.getElementById('tile-concrete').checked = tileType.isConcrete;
+    syncConcreteColor(tileType.isConcrete);
     document.getElementById('tile-color').value = tileType.color;
     document.getElementById('tile-name').value = tileType.name;
-    document.getElementById('tile-concrete').checked = tileType.isConcrete;
     document.getElementById('glue-n').value = tileType.glues[0] === ' ' ? '' : tileType.glues[0];
     document.getElementById('glue-e').value = tileType.glues[1] === ' ' ? '' : tileType.glues[1];
     document.getElementById('glue-s').value = tileType.glues[2] === ' ' ? '' : tileType.glues[2];
